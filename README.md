@@ -55,6 +55,12 @@ python cueclinic.py tidy captions.srt
 
 # 8. Frame-rate conversion: 25 fps captions, 23.976 fps video
 python cueclinic.py scale captions.srt --from-fps 25 --to-fps 23.976
+
+# 9. Give too-short cues reading time from the gap after them
+python cueclinic.py extend captions.srt --min-seconds 1.2
+
+# 10. Plain-text transcript for a blog post or show notes
+python cueclinic.py transcript captions.srt --timestamps
 ```
 
 Add `--dry-run` to any fix to preview it without writing a file.
@@ -106,13 +112,24 @@ kept whole and flagged for a manual merge instead of being destroyed.
 The cues still carry long-video timestamps. Use `split --from … --to …`
 to extract the clip's cues reset to `00:00`.
 
+**Some captions flash by too fast to read. Can I fix that?**
+Run `extend --min-seconds 1.2`: a too-short cue is extended into the
+silence after it, always stopping before the next cue so it never
+creates an overlap. If there is no gap, the cue is left unchanged and
+reported — split or retime it by hand.
+
+**Can I turn captions into a readable transcript?**
+Yes: `transcript` writes plain text (one paragraph per cue, words
+preserved exactly), and `--timestamps` adds `[HH:MM:SS]` stamps for
+show notes and blog posts.
+
 **Does it upload my files anywhere?**
 No. It is a single offline Python file with zero dependencies.
 
 ## Tests
 
 ```bash
-python -m unittest -v   # 20 tests
+python -m unittest -v   # 24 tests
 ```
 
 ## License

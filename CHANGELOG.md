@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.0 — 2027-01-01
+- `extend`: give too-short cues a minimum on-screen time
+  (`--min-seconds`, default 1.0) by extending into the following
+  gap, always stopping 0.08s before the next cue so no overlap is
+  created; cues with no gap are left unchanged and reported.
+- `transcript`: plain-text transcript from captions, one paragraph
+  per cue, words preserved exactly; `--timestamps` adds
+  `[HH:MM:SS]` stamps for show notes and blog posts.
+- 4 new tests (24 total).
+
 ## v1.1.0 — 2027-01-01
 - `tidy`: sort cues into start-time order, drop empty cues, trim
   overlapping cue ends back to the next start; every change reported,

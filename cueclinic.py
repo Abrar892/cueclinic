@@ -40,7 +40,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Readability thresholds (common caption guidance: at most two short
 # lines per caption; these are warnings, never automatic rewrites).
