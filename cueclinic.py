@@ -382,6 +382,25 @@ def scale_cues(cues: list, factor: float):
             for c in cues]
 
 
+def transcript_text(cues: list, timestamps: bool = False) -> str:
+    """Plain-text transcript from captions: one paragraph per cue,
+    lines joined with a space, words preserved exactly (Urdu/Roman
+    Urdu included). Optional [HH:MM:SS] start stamp per cue for
+    show notes and blog posts. Empty cues are skipped."""
+    lines = []
+    for cue in sorted(cues, key=lambda c: (c.start, c.end)):
+        text = " ".join(part.strip() for part in cue.text.split("\n")
+                        if part.strip())
+        if not text:
+            continue
+        if timestamps:
+            stamp = format_time(cue.start, "vtt").split(".")[0]
+            lines.append(f"[{stamp}] {text}")
+        else:
+            lines.append(text)
+    return "\n\n".join(lines) + ("\n" if lines else "")
+
+
 # ------------------------------------------------------------------ CLI
 
 def _out_path(src: Path, suffix: str, fmt: str, explicit) -> Path:
@@ -487,6 +506,12 @@ def main(argv=None) -> int:
     sp.add_argument("--min-seconds", type=float, default=1.0,
                     help="minimum on-screen time (default 1.0)")
 
+    sp = sub.add_parser("transcript", help="plain-text transcript "
+                        "from captions (blog posts, notes, search)")
+    common(sp)
+    sp.add_argument("--timestamps", action="store_true",
+                    help="prefix each cue with [HH:MM:SS]")
+
     args = p.parse_args(argv)
 
     if args.cmd == "merge":
@@ -588,6 +613,23 @@ def main(argv=None) -> int:
         return _write(cues, cap.fmt,
                       _out_path(src, "extended", cap.fmt, args.out),
                       args.dry_run, note)
+
+    if args.cmd == "transcript":
+        text = transcript_text(cap.cues, args.timestamps)
+        out = _out_path(src, "transcript", "txt", args.out)
+        if args.dry_run:
+            print(f"[dry-run] would write {len(text.split())} words "
+                  f"to {out}")
+            print(text[:400])
+            return 0
+        if out.exists():
+            print(f"Refusing to overwrite existing file: {out}",
+                  file=sys.stderr)
+            return 2
+        out.write_text(text, encoding="utf-8")
+        print(f"Wrote transcript ({len(text.split())} words) to {out} "
+              f"(original untouched)")
+        return 0
 
     if args.cmd == "convert":
         return _write(cap.cues, args.to,
