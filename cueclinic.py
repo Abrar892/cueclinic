@@ -24,6 +24,8 @@ Usage:
   python cueclinic.py split captions.srt --from 00:14:20 --to 00:15:20
   python cueclinic.py merge part1.srt part2.srt --offset 00:10:00
   python cueclinic.py convert captions.srt --to vtt
+  python cueclinic.py tidy captions.srt
+  python cueclinic.py scale captions.srt --from-fps 25 --to-fps 23.976
 
 Add --dry-run to preview any fix without writing a file.
 """
@@ -299,6 +301,39 @@ def merge_cues(first: list, second: list, offset: float):
     return merged
 
 
+def tidy_cues(cues: list):
+    """Structural cleanup that never rewrites words: sort by start,
+    drop cues with no text, and trim an overlapping cue's end back to
+    the next cue's start. A cue that would be trimmed to nothing
+    (two cues starting together) is kept whole and reported instead
+    of being silently destroyed. Returns (cues, changes list)."""
+    changes = []
+    kept = []
+    for cue in cues:
+        if cue.text.strip():
+            kept.append(Cue(cue.start, cue.end, cue.text, cue.settings))
+        else:
+            changes.append(
+                f"dropped empty cue at {format_time(cue.start)}")
+    ordered = sorted(kept, key=lambda c: (c.start, c.end))
+    if [id(c) for c in ordered] != [id(c) for c in kept]:
+        changes.append("sorted cues into start-time order")
+    for i in range(len(ordered) - 1):
+        cue, nxt = ordered[i], ordered[i + 1]
+        if nxt.start < cue.end:
+            if nxt.start > cue.start:
+                changes.append(
+                    f"trimmed cue ending {format_time(cue.end)} back to "
+                    f"{format_time(nxt.start)} (overlap "
+                    f"{cue.end - nxt.start:.2f}s)")
+                cue.end = nxt.start
+            else:
+                changes.append(
+                    f"kept overlapping cues both starting "
+                    f"{format_time(cue.start)} - merge them by hand")
+    return ordered, changes
+
+
 # ------------------------------------------------------------------ CLI
 
 def _out_path(src: Path, suffix: str, fmt: str, explicit) -> Path:
@@ -383,6 +418,10 @@ def main(argv=None) -> int:
     common(sp)
     sp.add_argument("--to", required=True, choices=["srt", "vtt"])
 
+    sp = sub.add_parser("tidy", help="sort cues, drop empties, "
+                        "trim overlaps (words never rewritten)")
+    common(sp)
+
     args = p.parse_args(argv)
 
     if args.cmd == "merge":
@@ -438,6 +477,14 @@ def main(argv=None) -> int:
                       args.dry_run,
                       f"Extracted {args.start} to {args.end}, "
                       f"reset to 00:00:00 for Shorts/Reels.")
+
+    if args.cmd == "tidy":
+        cues, changes = tidy_cues(cap.cues)
+        note = ("Tidied: " + "; ".join(changes) + "." if changes
+                else "Already tidy - no structural changes needed.")
+        return _write(cues, cap.fmt,
+                      _out_path(src, "tidy", cap.fmt, args.out),
+                      args.dry_run, note)
 
     if args.cmd == "convert":
         return _write(cap.cues, args.to,
