@@ -3,7 +3,8 @@
 import unittest
 
 from cueclinic import (Cue, audit, format_time, merge_cues, parse_captions,
-                       parse_time, render, shift_cues, split_cues, sync_cues)
+                       parse_time, render, scale_cues, shift_cues,
+                       split_cues, sync_cues, tidy_cues)
 
 SRT = """1
 00:00:01,000 --> 00:00:03,000
@@ -141,6 +142,37 @@ class TestFixes(unittest.TestCase):
         merged = merge_cues(self.cues[:1], self.cues[:1], 600)
         self.assertEqual(len(merged), 2)
         self.assertEqual(merged[1].start, 601.0)
+
+    def test_tidy_trims_overlap_and_drops_empty(self):
+        cues, changes = tidy_cues(
+            [Cue(4, 6, "b"), Cue(1, 4.5, "a"), Cue(7, 8, "  ")])
+        self.assertEqual([c.text for c in cues], ["a", "b"])
+        self.assertEqual(cues[0].end, 4.0)
+        self.assertTrue(any("trimmed" in c for c in changes))
+        self.assertTrue(any("empty" in c for c in changes))
+        self.assertTrue(any("sorted" in c for c in changes))
+
+    def test_tidy_keeps_same_start_pair_and_reports(self):
+        cues, changes = tidy_cues([Cue(1, 3, "a"), Cue(1, 2, "b")])
+        self.assertEqual(len(cues), 2)
+        self.assertTrue(any("by hand" in c for c in changes))
+
+    def test_tidy_clean_file_no_changes(self):
+        cues, changes = tidy_cues(self.cues)
+        self.assertEqual(changes, [])
+        self.assertEqual(len(cues), 3)
+
+    def test_scale_fps_conversion(self):
+        # 25 fps captions on a 23.976 fps release land later.
+        cues = scale_cues([Cue(100, 102, "x")], 25 / 23.976)
+        self.assertAlmostEqual(cues[0].start, 104.2709, places=3)
+        self.assertEqual(cues[0].text, "x")
+
+    def test_scale_rejects_non_positive(self):
+        with self.assertRaises(ValueError):
+            scale_cues(self.cues, 0)
+        with self.assertRaises(ValueError):
+            scale_cues(self.cues, -1.04)
 
 
 if __name__ == "__main__":
