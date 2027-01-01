@@ -334,6 +334,17 @@ def tidy_cues(cues: list):
     return ordered, changes
 
 
+def scale_cues(cues: list, factor: float):
+    """Multiply every timestamp by a factor. Frame-rate conversion is
+    the common case: captions timed against a 25 fps cut drift on a
+    23.976 fps release because each frame is shown longer, so events
+    land later by 25/23.976. factor = from_fps / to_fps."""
+    if factor <= 0:
+        raise ValueError("scale factor must be positive")
+    return [Cue(c.start * factor, c.end * factor, c.text, c.settings)
+            for c in cues]
+
+
 # ------------------------------------------------------------------ CLI
 
 def _out_path(src: Path, suffix: str, fmt: str, explicit) -> Path:
@@ -422,6 +433,16 @@ def main(argv=None) -> int:
                         "trim overlaps (words never rewritten)")
     common(sp)
 
+    sp = sub.add_parser("scale", help="frame-rate drift conversion "
+                        "(e.g. 25 fps captions on a 23.976 fps video)")
+    common(sp)
+    sp.add_argument("--from-fps", type=float,
+                    help="frame rate the captions were timed against")
+    sp.add_argument("--to-fps", type=float,
+                    help="frame rate of the video you have now")
+    sp.add_argument("--factor", type=float,
+                    help="or give the time multiplier directly")
+
     args = p.parse_args(argv)
 
     if args.cmd == "merge":
@@ -484,6 +505,31 @@ def main(argv=None) -> int:
                 else "Already tidy - no structural changes needed.")
         return _write(cues, cap.fmt,
                       _out_path(src, "tidy", cap.fmt, args.out),
+                      args.dry_run, note)
+
+    if args.cmd == "scale":
+        if args.factor is not None:
+            factor = args.factor
+            note = f"Scaled all timestamps by {factor:.6f}."
+        elif args.from_fps and args.to_fps:
+            if args.from_fps <= 0 or args.to_fps <= 0:
+                print("frame rates must be positive", file=sys.stderr)
+                return 2
+            factor = args.from_fps / args.to_fps
+            note = (f"Frame-rate conversion {args.from_fps:g} -> "
+                    f"{args.to_fps:g} fps (timestamps x{factor:.6f}). "
+                    f"Fixes steady drift from a frame-rate mismatch.")
+        else:
+            print("scale needs --from-fps and --to-fps, or --factor",
+                  file=sys.stderr)
+            return 2
+        try:
+            cues = scale_cues(cap.cues, factor)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return _write(cues, cap.fmt,
+                      _out_path(src, "scaled", cap.fmt, args.out),
                       args.dry_run, note)
 
     if args.cmd == "convert":
