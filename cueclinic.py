@@ -26,6 +26,8 @@ Usage:
   python cueclinic.py convert captions.srt --to vtt
   python cueclinic.py tidy captions.srt
   python cueclinic.py scale captions.srt --from-fps 25 --to-fps 23.976
+  python cueclinic.py extend captions.srt --min-seconds 1.2
+  python cueclinic.py transcript captions.srt --timestamps
 
 Add --dry-run to preview any fix without writing a file.
 """
@@ -334,6 +336,41 @@ def tidy_cues(cues: list):
     return ordered, changes
 
 
+def extend_cues(cues: list, min_seconds: float, keep_gap: float = 0.08):
+    """Give too-short cues reading time by extending their end into
+    the silence after them. A cue is never extended into the next
+    cue: at least `keep_gap` seconds stay between captions, so the
+    fix cannot create an overlap. Cues with no room are kept as-is
+    and reported, never silently left or merged. The last cue can
+    always be extended. Returns (cues, changes list)."""
+    if min_seconds <= 0:
+        raise ValueError("minimum duration must be positive")
+    ordered = sorted(
+        (Cue(c.start, c.end, c.text, c.settings) for c in cues),
+        key=lambda c: (c.start, c.end))
+    changes = []
+    for i, cue in enumerate(ordered):
+        if cue.duration >= min_seconds:
+            continue
+        wanted_end = cue.start + min_seconds
+        limit = (ordered[i + 1].start - keep_gap
+                 if i + 1 < len(ordered) else wanted_end)
+        new_end = min(wanted_end, limit)
+        if new_end > cue.end:
+            changes.append(
+                f"extended cue at {format_time(cue.start)} from "
+                f"{cue.duration:.2f}s to {new_end - cue.start:.2f}s"
+                + ("" if new_end >= wanted_end
+                   else " (all the gap there was)"))
+            cue.end = new_end
+        else:
+            changes.append(
+                f"cue at {format_time(cue.start)} is only "
+                f"{cue.duration:.2f}s with no gap after it - "
+                f"left unchanged, split or retime it by hand")
+    return ordered, changes
+
+
 def scale_cues(cues: list, factor: float):
     """Multiply every timestamp by a factor. Frame-rate conversion is
     the common case: captions timed against a 25 fps cut drift on a
@@ -443,6 +480,13 @@ def main(argv=None) -> int:
     sp.add_argument("--factor", type=float,
                     help="or give the time multiplier directly")
 
+    sp = sub.add_parser("extend", help="give too-short cues reading "
+                        "time using the gap after them (never "
+                        "overlaps the next cue)")
+    common(sp)
+    sp.add_argument("--min-seconds", type=float, default=1.0,
+                    help="minimum on-screen time (default 1.0)")
+
     args = p.parse_args(argv)
 
     if args.cmd == "merge":
@@ -530,6 +574,19 @@ def main(argv=None) -> int:
             return 2
         return _write(cues, cap.fmt,
                       _out_path(src, "scaled", cap.fmt, args.out),
+                      args.dry_run, note)
+
+    if args.cmd == "extend":
+        try:
+            cues, changes = extend_cues(cap.cues, args.min_seconds)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        note = ("Extended: " + "; ".join(changes) + "." if changes
+                else f"Every cue already lasts at least "
+                     f"{args.min_seconds:g}s - nothing to extend.")
+        return _write(cues, cap.fmt,
+                      _out_path(src, "extended", cap.fmt, args.out),
                       args.dry_run, note)
 
     if args.cmd == "convert":
