@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""CueClinic - audit and fix SRT / WebVTT caption files, offline.
+
+Captions break in different ways: a constant offset (intro added or
+trimmed), steady drift (frame-rate mismatch), a clip carved out of a
+long video whose cues still start at 00:14:20, chapter files that all
+start at 00:00, and quiet readability problems (lines too long, cues
+too short to read, overlaps). Each needs a different fix.
+
+CueClinic leads with an audit, then offers the fixes in one offline
+CLI. No upload, no account, no dependencies. The original file is
+never modified - every fix writes a new file. Cue text is preserved
+exactly (English, Urdu, Roman Urdu); RTL text is never reordered.
+
+It does not transcribe or translate, and it cannot judge whether the
+words match the audio - you measure the offset, it applies the maths.
+Linear sync cannot fix jumps caused by mid-video cuts.
+
+Usage:
+  python cueclinic.py audit captions.srt [--json]
+  python cueclinic.py shift captions.srt --by +2.5
+  python cueclinic.py sync captions.srt --first 00:00:05,000=00:00:07,500 \
+                                        --last  00:09:58,000=00:10:04,000
+  python cueclinic.py split captions.srt --from 00:14:20 --to 00:15:20
+  python cueclinic.py merge part1.srt part2.srt --offset 00:10:00
+  python cueclinic.py convert captions.srt --to vtt
+
+Add --dry-run to preview any fix without writing a file.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+# Readability thresholds (common caption guidance: at most two short
+# lines per caption; these are warnings, never automatic rewrites).
+MAX_LINE_CHARS = 42
+MAX_LINES = 2
+MAX_CPS = 20.0          # characters per second
+MIN_CUE_SECONDS = 0.8
+LONG_GAP_SECONDS = 10.0
+
+_TIME_RE = re.compile(
+    r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})")
+_ARROW_RE = re.compile(r"(.+?)\s*-->\s*(.+)")
+
+
+@dataclass
+class Cue:
+    start: float          # seconds
+    end: float            # seconds
+    text: str             # preserved exactly, lines joined by \n
+    settings: str = ""    # WebVTT cue settings, kept verbatim
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+
+@dataclass
+class CaptionFile:
+    cues: list = field(default_factory=list)
+    fmt: str = "srt"      # "srt" or "vtt"
+    problems: list = field(default_factory=list)  # parse-level issues
+
+
+# ---------------------------------------------------------------- time
+
+def parse_time(value: str) -> float:
+    """Parse HH:MM:SS,mmm / MM:SS.mmm / plain seconds into seconds."""
+    value = value.strip()
+    m = _TIME_RE.fullmatch(value)
+    if m:
+        h = int(m.group(1) or 0)
+        mins, secs = int(m.group(2)), int(m.group(3))
+        ms = int(m.group(4).ljust(3, "0"))
+        return h * 3600 + mins * 60 + secs + ms / 1000.0
+    # HH:MM:SS or MM:SS without milliseconds
+    parts = value.split(":")
+    if len(parts) in (2, 3) and all(p.isdigit() for p in parts):
+        nums = [int(p) for p in parts]
+        if len(nums) == 2:
+            return nums[0] * 60 + nums[1]
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return float(value)  # plain seconds; raises ValueError if junk
+
+
+def format_time(seconds: float, fmt: str = "srt") -> str:
+    seconds = max(0.0, seconds)
+    total_ms = int(round(seconds * 1000))
+    ms, rem = total_ms % 1000, total_ms // 1000
+    secs, rem = rem % 60, rem // 60
+    mins, hours = rem % 60, rem // 60
+    sep = "," if fmt == "srt" else "."
+    return f"{hours:02d}:{mins:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+# --------------------------------------------------------------- parse
+
+def parse_captions(raw: str) -> CaptionFile:
+    """Parse SRT or WebVTT text. BOM/CRLF tolerant; text kept exact."""
+    text = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    result = CaptionFile()
+    blocks = re.split(r"\n\s*\n", text.strip("\n"))
+    first = blocks[0].strip() if blocks else ""
+    if first.startswith("WEBVTT"):
+        result.fmt = "vtt"
+        blocks = blocks[1:]
+        # Drop VTT metadata blocks (NOTE / STYLE / REGION).
+        blocks = [b for b in blocks
+                  if not b.strip().split("\n")[0].strip()
+                  .startswith(("NOTE", "STYLE", "REGION"))]
+    expected_index = 1
+    for block in blocks:
+        lines = [ln for ln in block.split("\n")]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        if not lines:
+            continue
+        # Optional SRT index / VTT cue identifier line.
+        if "-->" not in lines[0]:
+            ident = lines.pop(0).strip()
+            if result.fmt == "srt":
+                if not ident.isdigit():
+                    result.problems.append(
+                        f"cue near '{ident[:30]}': missing/invalid number")
+                elif int(ident) != expected_index:
+                    result.problems.append(
+                        f"numbering: expected {expected_index}, found {ident}")
+                    expected_index = int(ident)
+                expected_index += 1
+        if not lines or "-->" not in lines[0]:
+            result.problems.append(
+                f"unparseable block skipped: {block.strip()[:40]!r}")
+            continue
+        m = _ARROW_RE.match(lines[0].strip())
+        start_s, rest = m.group(1).strip(), m.group(2).strip()
+        end_token, _, settings = rest.partition(" ")
+        try:
+            start = parse_time(start_s)
+            end = parse_time(end_token)
+        except ValueError:
+            result.problems.append(
+                f"bad timecode skipped: {lines[0].strip()[:60]!r}")
+            continue
+        cue_text = "\n".join(lines[1:]).strip("\n")
+        result.cues.append(Cue(start, end, cue_text, settings.strip()))
+    return result
+
+
+def load(path: Path) -> CaptionFile:
+    return parse_captions(path.read_text(encoding="utf-8-sig",
+                                         errors="replace"))
+
+
+def render(cues: list, fmt: str) -> str:
+    out = []
+    if fmt == "vtt":
+        out.append("WEBVTT\n")
+    for i, cue in enumerate(cues, 1):
+        if fmt == "srt":
+            out.append(str(i))
+        line = (f"{format_time(cue.start, fmt)} --> "
+                f"{format_time(cue.end, fmt)}")
+        if fmt == "vtt" and cue.settings:
+            line += " " + cue.settings
+        out.append(line)
+        out.append(cue.text)
+        out.append("")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+# --------------------------------------------------------------- audit
+
+def audit(cap: CaptionFile) -> dict:
+    cues = cap.cues
+    issues = list(cap.problems)
+    overlaps = long_lines = many_lines = fast = short = gaps = 0
+    negative = 0
+    for i, cue in enumerate(cues):
+        n = i + 1
+        if cue.duration <= 0:
+            negative += 1
+            issues.append(f"cue {n}: ends at/before it starts "
+                          f"({format_time(cue.start)} --> "
+                          f"{format_time(cue.end)})")
+        lines = cue.text.split("\n") if cue.text else []
+        if len(lines) > MAX_LINES:
+            many_lines += 1
+            issues.append(f"cue {n}: {len(lines)} lines "
+                          f"(guidance: at most {MAX_LINES})")
+        for ln in lines:
+            if len(ln) > MAX_LINE_CHARS:
+                long_lines += 1
+                issues.append(f"cue {n}: line of {len(ln)} chars "
+                              f"(guidance: at most {MAX_LINE_CHARS})")
+                break
+        if 0 < cue.duration < MIN_CUE_SECONDS:
+            short += 1
+            issues.append(f"cue {n}: only {cue.duration:.2f}s on screen "
+                          f"(under {MIN_CUE_SECONDS}s is hard to read)")
+        chars = len(cue.text.replace("\n", " "))
+        if cue.duration > 0 and chars / cue.duration > MAX_CPS:
+            fast += 1
+            issues.append(f"cue {n}: {chars / cue.duration:.0f} chars/sec "
+                          f"(over {MAX_CPS:.0f} is hard to read)")
+        if i + 1 < len(cues):
+            nxt = cues[i + 1]
+            if nxt.start < cue.end:
+                overlaps += 1
+                issues.append(f"cue {n} overlaps cue {n + 1} by "
+                              f"{cue.end - nxt.start:.2f}s")
+            elif nxt.start - cue.end > LONG_GAP_SECONDS:
+                gaps += 1
+                issues.append(f"gap of {nxt.start - cue.end:.1f}s "
+                              f"after cue {n}")
+    duration = max((c.end for c in cues), default=0.0)
+    return {
+        "format": cap.fmt,
+        "cues": len(cues),
+        "duration_seconds": round(duration, 3),
+        "duration": format_time(duration),
+        "overlaps": overlaps,
+        "non_positive_durations": negative,
+        "long_lines": long_lines,
+        "too_many_lines": many_lines,
+        "too_fast_cps": fast,
+        "too_short_cues": short,
+        "long_gaps": gaps,
+        "issues": issues,
+        "healthy": not issues,
+    }
+
+
+def print_audit(report: dict, name: str) -> None:
+    print(f"CueClinic audit - {name}")
+    print(f"  format {report['format'].upper()}   cues {report['cues']}"
+          f"   last cue ends {report['duration']}")
+    if report["healthy"]:
+        print("  No readability or timing problems found.")
+        return
+    print(f"  {len(report['issues'])} issue(s):")
+    for issue in report["issues"]:
+        print(f"   - {issue}")
+
+
+# ---------------------------------------------------------------- fixes
+
+def shift_cues(cues: list, by: float):
+    """Constant offset. Returns (new cues, clamped count)."""
+    out, clamped = [], 0
+    for cue in cues:
+        start, end = cue.start + by, cue.end + by
+        if start < 0:
+            clamped += 1
+            end = max(0.0, end)
+            start = 0.0
+            if end <= start:
+                end = start  # keep zero-length visible in audit, not hidden
+        out.append(Cue(start, end, cue.text, cue.settings))
+    return out, clamped
+
+
+def sync_cues(cues: list, first_obs: float, first_target: float,
+              last_obs: float, last_target: float):
+    """Two-point linear retime for drift: t' = m*t + b."""
+    if last_obs == first_obs:
+        raise ValueError("first and last anchor times must differ")
+    m = (last_target - first_target) / (last_obs - first_obs)
+    b = first_target - m * first_obs
+    out = [Cue(max(0.0, m * c.start + b), max(0.0, m * c.end + b),
+               c.text, c.settings) for c in cues]
+    return out, m, b
+
+
+def split_cues(cues: list, start: float, end: float):
+    """Cues overlapping [start, end], reset so the clip starts at 00:00.
+    Partially-overlapping cues are clamped to the clip window."""
+    out = []
+    for cue in cues:
+        if cue.end <= start or cue.start >= end:
+            continue
+        out.append(Cue(max(cue.start, start) - start,
+                       min(cue.end, end) - start,
+                       cue.text, cue.settings))
+    return out
+
+
+def merge_cues(first: list, second: list, offset: float):
+    shifted, _ = shift_cues(second, offset)
+    merged = list(first) + shifted
+    merged.sort(key=lambda c: (c.start, c.end))
+    return merged
+
+
+# ------------------------------------------------------------------ CLI
+
+def _out_path(src: Path, suffix: str, fmt: str, explicit) -> Path:
+    if explicit:
+        return Path(explicit)
+    return src.with_name(f"{src.stem}.{suffix}.{fmt}")
+
+
+def _write(cues, fmt, out: Path, dry_run: bool, note: str) -> int:
+    if dry_run:
+        print(f"[dry-run] {note}")
+        print(f"[dry-run] would write {len(cues)} cues to {out}")
+        if cues:
+            print(f"[dry-run] first cue {format_time(cues[0].start, fmt)}"
+                  f" --> {format_time(cues[0].end, fmt)}")
+            print(f"[dry-run] last cue  {format_time(cues[-1].start, fmt)}"
+                  f" --> {format_time(cues[-1].end, fmt)}")
+        return 0
+    if out.exists():
+        print(f"Refusing to overwrite existing file: {out}", file=sys.stderr)
+        return 2
+    out.write_text(render(cues, fmt), encoding="utf-8")
+    print(f"{note}")
+    print(f"Wrote {len(cues)} cues to {out} (original untouched)")
+    return 0
+
+
+def _anchor(value: str):
+    obs, sep, target = value.partition("=")
+    if not sep:
+        raise argparse.ArgumentTypeError(
+            "anchor must look like OBSERVED=TARGET, "
+            "e.g. 00:00:05,000=00:00:07,500")
+    return parse_time(obs), parse_time(target)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(
+        prog="cueclinic",
+        description="Audit and fix SRT/WebVTT captions offline. "
+                    "Originals are never modified.")
+    p.add_argument("--version", action="version",
+                   version=f"CueClinic {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp):
+        sp.add_argument("file")
+        sp.add_argument("-o", "--out", help="output file (default: new "
+                        "file next to the original)")
+        sp.add_argument("--dry-run", action="store_true",
+                        help="preview only, write nothing")
+
+    sp = sub.add_parser("audit", help="readability + timing report")
+    sp.add_argument("file")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("shift", help="constant offset (intro added/trimmed)")
+    common(sp)
+    sp.add_argument("--by", required=True,
+                    help="seconds, e.g. +2.5 or -1.2")
+
+    sp = sub.add_parser("sync", help="two-point linear retime (drift)")
+    common(sp)
+    sp.add_argument("--first", required=True, type=_anchor,
+                    help="OBSERVED=TARGET for an early cue")
+    sp.add_argument("--last", required=True, type=_anchor,
+                    help="OBSERVED=TARGET for a late cue")
+
+    sp = sub.add_parser("split", help="extract a clip, reset to 00:00")
+    common(sp)
+    sp.add_argument("--from", dest="start", required=True)
+    sp.add_argument("--to", dest="end", required=True)
+
+    sp = sub.add_parser("merge", help="join chapter files with an offset")
+    sp.add_argument("files", nargs=2)
+    sp.add_argument("--offset", required=True,
+                    help="where the second file starts, e.g. 00:10:00")
+    sp.add_argument("-o", "--out")
+    sp.add_argument("--dry-run", action="store_true")
+
+    sp = sub.add_parser("convert", help="SRT <-> WebVTT")
+    common(sp)
+    sp.add_argument("--to", required=True, choices=["srt", "vtt"])
+
+    args = p.parse_args(argv)
+
+    if args.cmd == "merge":
+        a, b = Path(args.files[0]), Path(args.files[1])
+        cap_a, cap_b = load(a), load(b)
+        merged = merge_cues(cap_a.cues, cap_b.cues, parse_time(args.offset))
+        out = _out_path(a, "merged", cap_a.fmt, args.out)
+        return _write(merged, cap_a.fmt, out, args.dry_run,
+                      f"Merged {len(cap_a.cues)} + {len(cap_b.cues)} cues "
+                      f"(second file offset by {args.offset}).")
+
+    src = Path(args.file)
+    if not src.exists():
+        print(f"No such file: {src}", file=sys.stderr)
+        return 2
+    cap = load(src)
+
+    if args.cmd == "audit":
+        report = audit(cap)
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print_audit(report, src.name)
+        return 0 if report["healthy"] else 1
+
+    if args.cmd == "shift":
+        by = float(args.by)
+        cues, clamped = shift_cues(cap.cues, by)
+        note = f"Shifted by {by:+.3f}s."
+        if clamped:
+            note += (f" {clamped} cue(s) clamped at 00:00:00 "
+                     f"(never writes negative timecodes).")
+        return _write(cues, cap.fmt,
+                      _out_path(src, "shifted", cap.fmt, args.out),
+                      args.dry_run, note)
+
+    if args.cmd == "sync":
+        cues, m, b = sync_cues(cap.cues, *args.first, *args.last)
+        note = (f"Linear retime t' = {m:.6f}*t {b:+.3f}s. "
+                f"Fixes steady drift; cannot fix jumps from mid-video cuts.")
+        return _write(cues, cap.fmt,
+                      _out_path(src, "synced", cap.fmt, args.out),
+                      args.dry_run, note)
+
+    if args.cmd == "split":
+        start, end = parse_time(args.start), parse_time(args.end)
+        if end <= start:
+            print("--to must be after --from", file=sys.stderr)
+            return 2
+        cues = split_cues(cap.cues, start, end)
+        return _write(cues, cap.fmt,
+                      _out_path(src, "clip", cap.fmt, args.out),
+                      args.dry_run,
+                      f"Extracted {args.start} to {args.end}, "
+                      f"reset to 00:00:00 for Shorts/Reels.")
+
+    if args.cmd == "convert":
+        return _write(cap.cues, args.to,
+                      _out_path(src, "converted", args.to, args.out),
+                      args.dry_run,
+                      f"Converted {cap.fmt.upper()} to {args.to.upper()}, "
+                      f"text preserved exactly.")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
