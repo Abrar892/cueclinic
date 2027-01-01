@@ -49,6 +49,12 @@ python cueclinic.py merge part1.srt part2.srt --offset 00:10:00
 
 # 6. Convert SRT to WebVTT (or back)
 python cueclinic.py convert captions.srt --to vtt
+
+# 7. Tidy structure: sort cues, drop empties, trim overlaps
+python cueclinic.py tidy captions.srt
+
+# 8. Frame-rate conversion: 25 fps captions, 23.976 fps video
+python cueclinic.py scale captions.srt --from-fps 25 --to-fps 23.976
 ```
 
 Add `--dry-run` to any fix to preview it without writing a file.
@@ -85,8 +91,16 @@ Run `audit` first, then `shift --by +2.5` (or `-1.2`). Positive moves
 captions later, negative moves them earlier.
 
 **My subtitles drift further out the longer the video plays.**
-That is frame-rate drift. Note where an early cue and a late cue
-*should* appear, then use `sync` with those two anchors.
+That is frame-rate drift. If you know both frame rates, use
+`scale --from-fps 25 --to-fps 23.976`. If you do not, note where an
+early cue and a late cue *should* appear and use `sync` with those
+two anchors.
+
+**My caption file has overlapping and out-of-order cues.**
+Run `tidy`: it sorts cues, drops empty ones, and trims an overlapping
+cue's end back to the next cue's start — reporting every change and
+never rewriting your words. Two cues starting at the same instant are
+kept whole and flagged for a manual merge instead of being destroyed.
 
 **Why do my Shorts/Reels show no captions from my SRT?**
 The cues still carry long-video timestamps. Use `split --from … --to …`
@@ -98,7 +112,7 @@ No. It is a single offline Python file with zero dependencies.
 ## Tests
 
 ```bash
-python -m unittest -v   # 15 tests
+python -m unittest -v   # 20 tests
 ```
 
 ## License

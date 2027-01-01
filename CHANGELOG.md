@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0 — 2027-01-01
+- `tidy`: sort cues into start-time order, drop empty cues, trim
+  overlapping cue ends back to the next start; every change reported,
+  same-start pairs kept whole and flagged, words never rewritten.
+- `scale`: frame-rate drift conversion (`--from-fps`/`--to-fps`, e.g.
+  25 -> 23.976) or a direct `--factor`; non-positive values rejected.
+- 5 new tests (20 total).
+
 ## v1.0.0 — 2027-01-01
 - Audit: overlaps, long lines, >2 lines, CPS, too-short cues,
   long gaps, numbering/format errors; plain report + `--json`.
