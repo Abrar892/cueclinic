@@ -2,9 +2,10 @@
 """Tests for CueClinic. Run: python -m unittest -v"""
 import unittest
 
-from cueclinic import (Cue, audit, format_time, merge_cues, parse_captions,
-                       parse_time, render, scale_cues, shift_cues,
-                       split_cues, sync_cues, tidy_cues)
+from cueclinic import (Cue, audit, extend_cues, format_time, merge_cues,
+                       parse_captions, parse_time, render, scale_cues,
+                       shift_cues, split_cues, sync_cues, tidy_cues,
+                       transcript_text)
 
 SRT = """1
 00:00:01,000 --> 00:00:03,000
@@ -173,6 +174,34 @@ class TestFixes(unittest.TestCase):
             scale_cues(self.cues, 0)
         with self.assertRaises(ValueError):
             scale_cues(self.cues, -1.04)
+
+    def test_extend_uses_gap_without_overlapping(self):
+        cues, changes = extend_cues([Cue(1, 1.4, "a"), Cue(3, 5, "b")], 1.2)
+        self.assertAlmostEqual(cues[0].end, 2.2)
+        self.assertLess(cues[0].end, cues[1].start)
+        self.assertTrue(any("extended" in c for c in changes))
+
+    def test_extend_partial_gap_and_no_gap_reported(self):
+        cues, changes = extend_cues(
+            [Cue(1, 1.4, "a"), Cue(1.8, 3, "b"), Cue(3, 3.3, "c"),
+             Cue(3.3, 5, "d")], 1.2)
+        self.assertAlmostEqual(cues[0].end, 1.72)  # gap minus keep-gap
+        self.assertEqual(cues[2].end, 3.3)         # no room, untouched
+        self.assertTrue(any("no gap" in c for c in changes))
+
+    def test_extend_last_cue_and_rejects_bad_minimum(self):
+        cues, _ = extend_cues([Cue(10, 10.3, "end")], 1.0)
+        self.assertAlmostEqual(cues[0].end, 11.0)
+        with self.assertRaises(ValueError):
+            extend_cues(self.cues, 0)
+
+    def test_transcript_plain_and_timestamped(self):
+        plain = transcript_text(self.cues)
+        self.assertIn("Hello world", plain)
+        self.assertIn("Second cue two lines", plain)
+        stamped = transcript_text(self.cues, timestamps=True)
+        self.assertTrue(stamped.startswith("[00:00:01] Hello world"))
+        self.assertEqual(transcript_text([Cue(0, 1, "  ")]), "")
 
 
 if __name__ == "__main__":
